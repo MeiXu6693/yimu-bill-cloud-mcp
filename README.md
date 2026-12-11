@@ -183,10 +183,13 @@ scripts/              CI 用 App 版本探测
 
 - 版本号只在 `package.json` 维护；`src/server.js` 与 CLI 都从 `src/version.js` 读取。
 - 打 tag 并推送：`git tag -a vX.Y.Z -m "..." && git push origin vX.Y.Z`。
-- tag 触发 [`.github/workflows/release.yml`](.github/workflows/release.yml)：测试 → 版本校验 →
-  GitHub Release（优先 `release-notes/<tag>.md`）。
-- 可选 npm：仓库 Secrets 配置 `NPM_TOKEN`（stage-only 即可）后，workflow 执行 `npm stage publish`；未配置则跳过。
-  staged 版本需维护者在 npm 上用 2FA 批准后才公开（本版已发布 `yimu-bill-cloud-mcp@0.2.0`）。
+- tag 触发 [`.github/workflows/release.yml`](.github/workflows/release.yml)：`npm ci` → 测试 → 打包校验 →
+  tag 与 `package.json` 版本校验 → npm 发布 → GitHub Release（优先 `release-notes/<tag>.md`）→ 等 registry 生效。
+- npm 发布走 **Trusted Publishing（GitHub OIDC）**：npm 包设置的 Trusted Publisher 里登记
+  `MeiXu6693` / `yimu-bill-cloud-mcp` / workflow `release.yml`；workflow 已声明 `id-token: write`，
+  发布自动带 provenance，整条流程不依赖任何 secret。发布状态以 `npm view yimu-bill-cloud-mcp version` 为准。
+- 重复 tag 重跑或补发：Actions → **release** → *Run workflow*，`tag` 填已存在的 tag；
+  已发布的 npm 版本与已存在的 GitHub Release 都会幂等跳过。
 
 ## CI：跟随一木记账 App 版本
 
