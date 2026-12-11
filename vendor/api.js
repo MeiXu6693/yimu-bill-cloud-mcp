@@ -53,7 +53,12 @@ export function unwrapEnvelope(data) {
         return null;
     // 服务端错误文本可能回显密码或令牌，不进入模型输出和启动日志。
     const suffix = typeof code === "number" && Number.isFinite(code) ? ` (code=${code})` : "";
-    throw new YimuError(`请求失败${suffix}`);
+    // 只保留两种固定的协议原因（限流/登录失效），其余 msg 一律不透出。
+    const reason = d.msg === "too_frequent" ? "too_frequent" : d.msg === "token_error" ? "token_error" : "";
+    const error = new YimuError(`请求失败${suffix}`);
+    error.code = typeof code === "number" && Number.isFinite(code) ? code : 0;
+    error.reason = reason;
+    throw error;
 }
 /** 账单归一化（app.js Fr() 移植） */
 export function normalizeBill(bill) {
@@ -147,7 +152,7 @@ export class YimuClient {
                 method,
                 headers,
                 body,
-                signal: AbortSignal.timeout(this.timeoutMs),
+                signal: AbortSignal.timeout(opts.timeoutMs ?? this.timeoutMs),
                 redirect: "error",
             });
         }

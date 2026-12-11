@@ -10,15 +10,10 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
-import { homedir } from "node:os";
 import path from "node:path";
+import { stateDir } from "./state-dir.js";
 
-const STATE_DIR =
-  process.env.YIMU_STATE_DIR ||
-  path.join(
-    process.env.XDG_STATE_HOME || path.join(homedir(), ".local", "state"),
-    "yimu-bill-cloud-mcp",
-  );
+const STATE_DIR = stateDir();
 
 /** 登录态文件路径（测试用来断言权限/内容）。 */
 export const AUTH_STORE_PATH = path.join(STATE_DIR, "auth.json");

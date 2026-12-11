@@ -2,6 +2,8 @@ import { z } from "zod";
 import QRCode from "qrcode";
 import { clearAuth, client, syncConfigFromClient } from "../client.js";
 import { clearStoredAuth, saveStoredAuth } from "../auth-store.js";
+import { CONFIG } from "../config.js";
+import { clearSnapshotState } from "../store.js";
 
 const SESSION_TTL_MS = 120_000;
 const MAX_SESSIONS = 8;
@@ -140,6 +142,7 @@ export function registerAuthTools(server) {
       inputSchema: {},
     },
     async () => {
+      const userId = CONFIG.userId;
       clearAuth();
       sessions.clear();
       try {
@@ -147,6 +150,8 @@ export function registerAuthTools(server) {
       } catch {
         // 删除失败不影响内存态已清空。
       }
+      // 本地账本快照含消费明细，退出登录一并删除。
+      clearSnapshotState(userId);
       return jsonContent({ logged_out: true });
     },
   );

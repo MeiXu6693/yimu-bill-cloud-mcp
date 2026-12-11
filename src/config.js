@@ -18,11 +18,24 @@ const token = envToken || stored?.token || "";
 /** true = 由 MCP 自己管理登录（无 YIMU_TOKEN），需要注册登录工具。 */
 export const AUTH_MANAGED = envToken === "";
 
+/** 读非负数字环境变量；0 是合法值（测试用它关掉缓存）。 */
+function num(value, fallback) {
+  const n = Number(value);
+  return Number.isFinite(n) && n >= 0 ? n : fallback;
+}
+
 export const CONFIG = {
   token,
   userId: String(process.env.YIMU_USER_ID || stored?.userId || jwtAudience(token)),
-  timeoutMs: Number(process.env.YIMU_TIMEOUT_MS || 30000),
+  timeoutMs: num(process.env.YIMU_TIMEOUT_MS, 30000) || 30000,
   mockBase: String(process.env.YIMU_MOCK_BASE || ""),
-  cacheTtlMs: Number(process.env.YIMU_CACHE_TTL_MS || 5000),
-  taxonomyTtlMs: Number(process.env.YIMU_TAXONOMY_TTL_MS || 600000),
+  // 快照内存缓存：同一轮对话里的多次读工具共享一次同步。
+  cacheTtlMs: num(process.env.YIMU_CACHE_TTL_MS, 30000),
+  taxonomyTtlMs: num(process.env.YIMU_TAXONOMY_TTL_MS, 600000),
+  // 本地快照超过这个时长就重新全量拉一次，作为数据漂移兜底。
+  fullRefreshMs: num(process.env.YIMU_FULL_REFRESH_MS, 24 * 3600 * 1000),
+  // 服务端返回 too_frequent 后，本地冷却这么久再发同步请求。
+  syncCooldownMs: num(process.env.YIMU_SYNC_COOLDOWN_MS, 60000),
+  // 首次全量快照约 300KB，经代理时可能较慢，单独给更长超时。
+  bootstrapTimeoutMs: num(process.env.YIMU_BOOTSTRAP_TIMEOUT_MS, 120000),
 };

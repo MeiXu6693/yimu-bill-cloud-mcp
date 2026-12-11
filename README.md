@@ -17,6 +17,8 @@
 - **语义化写入**：`bill_add` / `bills_add` / `bill_update` / `bill_delete` / `transfer_add` 只传业务参数（账户名、分类名、金额、优惠…），payload 构造、字段校验、账户/分类解析都在服务端完成。
 - **自动余额**：网页 API 的增删改不维护资产余额；MCP 统一计算 Δ、写 `save_asset`、回读校验（容差 0.005）。
 - **App 对等查询**：`overview` / `query_bills` / `stats` / `accounts` / `report`（流水、预算、持仓、目录），统计口径排除「不计收支」与「报销中」。
+- **增量同步**：首次拉一次全量并落盘到本地快照，之后只按游标拉变更、并按删除历史剔除已删记录；
+  不再每次读工具都请求云端全量同步（官方对该接口限流，`code=1 too_frequent`）。
 - **瞬时失败自动重试**：网络/超时/5xx 自动重试 3 次；写请求额外重试 `code=1`；耗尽后只返回「云端暂时不可用」。
 - **可测试**：`npm test` 用本地 mock API，不连真实账号。
 
@@ -28,7 +30,7 @@
 git clone https://github.com/MeiXu6693/yimu-bill-cloud-mcp.git
 cd yimu-bill-cloud-mcp
 npm install
-npm test          # 24 个用例（含离线清单、独立登录与持久化）
+npm test          # 32 个用例（含离线清单、独立登录、增量同步与限流提示）
 
 node src/index.js
 ```
@@ -50,6 +52,11 @@ node src/index.js
 - `YIMU_TOKEN`：可选。已有网页版 JWT 时显式传入，跳过扫码登录（DSH、CI、headless 场景）。
 - `YIMU_USER_ID`：可选，缺省从 token 的 `aud` 推断。
 - `YIMU_STATE_DIR`：仅测试/容器隔离用，一般不需要设置。
+- `YIMU_CACHE_TTL_MS`：快照内存缓存时长，默认 `30000`；`0` 表示每次读都同步。
+- `YIMU_TAXONOMY_TTL_MS`：资产/分类/账本名称缓存时长，默认 `600000`。
+- `YIMU_FULL_REFRESH_MS`：本地快照多久后重新全量，默认 24 小时。
+- `YIMU_SYNC_COOLDOWN_MS`：被服务端限流后的本地冷却，默认 `60000`。
+- `YIMU_BOOTSTRAP_TIMEOUT_MS`：首次全量请求超时（约 300KB），默认 `120000`。
 - 测试专用：`YIMU_MOCK_BASE` 可把官方域名重写到本地 mock。
 
 ### 作为 MCP 服务注册（Claude Desktop、其他 MCP 客户端）
@@ -115,7 +122,25 @@ DSH 插件模式由插件注入 `YIMU_TOKEN`，不会注册这 3 个工具。
 - **完整校验**：账单必须包含 `billId/inAssetTime/updateTime/billShareInfo/discountNumber` 等字段，缺字段直接拒绝（防“账单页看不见”的 ghost 记录）。
 - **幂等**：账单可显式传 `bill_id`（1e8–2^31-1），已存在则跳过。
 - **分类**：内置分类 id↔名称随包发布（`src/data/categories_default.json`），与云端自定义分类合并；支持 `"食品餐饮"`、`"食品餐饮-午餐"`、数字 ID。
-- **缓存**：全量快照 TTL 5s、taxonomy 10 分钟；写后失效并轮询确认。
+- **缓存**：快照内存 TTL 30s、taxonomy 10 分钟；写后失效并退避回读确认。
+
+## 同步与本地快照
+
+一木网页端把「全量同步」和「增量同步」分开：前者（`time=0`）服务端限流，短时间内重复调用会返回
+`{"code":1,"msg":"too_frequent"}`；后者按 `syncTime` 只取变更。本 MCP 按网页端 `updateByTime()` 的做法实现：
+
+1. **首次**（本机没有快照、快照损坏、或超过 `YIMU_FULL_REFRESH_MS`）：拉一次全量。
+   这里用 `time=1` 走普通增量通道拿到等价的全量数据，避免官方对 `time=0` 的全量限流。
+2. **之后**：先取删除历史（按 `tableType/typeId` 剔除），再按游标拉变更并按主键合并；
+   游标回退 10 秒，覆盖客户端/服务端时钟差与本进程刚写入的记录。
+3. **落盘**：`$XDG_STATE_HOME/yimu-bill-cloud-mcp/snapshot-<userId>.json`（默认 `~/.local/state/...`），
+   目录 0700、文件 0600、原子写入；只含账本数据，不含 token。`logout` 会一并删除。
+   容器里 HOME 常被挂成只读（DSH 默认如此），此时快照退到 `$TMPDIR/yimu-bill-cloud-mcp-<uid>`，
+   容器重启后丢失、下次全量重拉一次；登录态始终只写 HOME，不退到临时目录。
+4. **降载**：快照 TTL 30 秒内复用、并发请求单飞；写后回读用 0.3/0.7/1.5/3 秒退避；
+   服务端仍返回 `too_frequent` 时进入 60 秒本地冷却，并提示「云端同步限流，请约 1 分钟后再试」。
+
+`admin domain=system action=refresh_cache` 会忽略本地状态重新全量拉一次，是数据异常时的人工兜底。
 
 ## 瞬时失败自动重试
 
@@ -138,9 +163,12 @@ src/version.js        版本唯一来源（读 package.json）
 src/server.js         注册 11 个业务工具（独立无 token 时再加 3 个登录工具）
 src/config.js         env 配置，或加载本机保存的登录态
 src/auth-store.js     独立登录态读写（0600）
+src/state-dir.js      状态目录（登录态与快照共用）
+src/store.js          本地账本快照读写（0600、原子写）
+src/sync.js           增量同步：游标、删除历史、按主键合并
 src/client.js         官方 API 薄封装 + 瞬时失败重试
 src/taxonomy.js       名称↔ID、内置分类默认表
-src/cache.js          快照缓存/失效
+src/cache.js          快照缓存/单飞/冷却 + 写后退避回读
 src/view.js           查询/统计/概览/账户/流水/预算视图
 src/write.js          语义写入（账单/转账/退款/余额）
 src/validate.js       payload 校验
@@ -196,6 +224,8 @@ YIMU_TOKEN=<JWT> YIMU_LIVE=1 npm run test:live # 追加登录态只读测试
 - 一木网页端的「退出登录」只清浏览器本地状态，实测**不会**让服务端 token 失效；重新扫码也不保证旧
   token 失效。token 泄露时按账号凭据泄露处理（改密/联系官方支持），不要假设重新登录即可吊销。
 - DSH 插件模式由 DSH 凭据库管理登录态，不读取/写入上述 auth store。
+- 本地快照 `snapshot-<userId>.json` 含账单明细（金额、商户、备注），同为 0700 目录、0600 文件权限，
+  与 `auth.json` 一样属于敏感数据；退出登录会删除，备份 DSH/家目录时按隐私数据处理。
 - 本仓库不含任何真实 token；测试全部走 mock。
 
 ## 免责声明
@@ -211,4 +241,3 @@ YIMU_TOKEN=<JWT> YIMU_LIVE=1 npm run test:live # 追加登录态只读测试
 - 本仓库复用的上游代码保存在 `vendor/`，其许可证原文见 `vendor/LICENSE`，来源与改动说明见 `NOTICE`；
   上游版权声明与许可声明随源码一并分发。
 - 本 fork 新增与修改的代码同样以 MIT 发布，见 `LICENSE`。
-

@@ -69,8 +69,10 @@ export function registerAdminTools(server) {
     if (a.domain === "system") {
       if (a.action === "refresh_cache") {
         invalidate();
+        // 人工兜底：忽略本地状态重新全量拉一次（平时靠增量同步）。
+        await snapshot({ full: true });
         const t = await refresh({ force: true });
-        return { refreshed: true, at: t.at };
+        return { refreshed: true, full: true, at: t.at };
       }
       if (a.action === "token_status") return { logged_in: Boolean(CONFIG.token), token_set: Boolean(CONFIG.token), user_id: CONFIG.userId, base_url: "https://yimubill.com/api" };
       if (a.action === "sync_start") return client.syncStart();

@@ -35,6 +35,9 @@ export function createMock() {
     budgets: [{ id: 1, budgetId: 1, budgetName: "月预算", year: 2026, month: 11, num: 5000, type: 1, userId: 1469378 }],
     stockAssets: [],
     assetIncome: [],
+    deletedHistory: [], // {tableType, typeId, deleteTime}：模拟服务端删除历史
+    syncCalls: [],      // {time}：记录 getUpdateDataPage 的 time 参数，供同步测试断言
+    requests: [],       // {method, path}：全部请求流水，供限流/重试次数断言
     inject: null,   // 测试用：{path, times, code?, httpStatus?} 模拟瞬时失败
     scanPolls: 0,   // 扫码状态轮询次数
   };
@@ -64,6 +67,7 @@ export function createMock() {
     req.on("end", () => {
       const url = new URL(req.url, "http://localhost");
       const path = url.pathname.replace(/^\/api/, "");
+      state.requests.push({ method: req.method, path });
       const json = () => { try { return body ? JSON.parse(body) : null; } catch { return null; } };
       if (state.inject && state.inject.path === path && state.inject.times > 0) {
         state.inject.times -= 1;
@@ -71,7 +75,7 @@ export function createMock() {
           res.writeHead(state.inject.httpStatus, { "content-type": "application/json" });
           return res.end(JSON.stringify({ code: state.inject.httpStatus, msg: "injected" }));
         }
-        return envelope(res, state.inject.code === undefined ? 1 : state.inject.code, null, "injected");
+        return envelope(res, state.inject.code === undefined ? 1 : state.inject.code, null, state.inject.msg || "injected");
       }
       // 扫码登录：第一次 pending，第二次成功（带顶层 token）
       if (path === "/scanLogin/addScanLogin") return envelope(res, 0, "scan-session-1");
@@ -88,13 +92,18 @@ export function createMock() {
       }
       // 读：资产
       if (path.startsWith("/asset/getAsset/")) return envelope(res, 0, state.assets);
-      // 读：全量快照
+      // 读：快照。time<=1 视为全量；time>1 只返回 updateTime 更新的记录（增量）。
       if (path.startsWith("/updateTime/getUpdateDataPage/")) {
+        const time = Number(path.slice(path.lastIndexOf("/") + 1)) || 0;
+        state.syncCalls.push({ time });
+        const full = !(time > 1);
+        const pick = (arr) => (full ? arr : arr.filter((row) => Number(row.updateTime || 0) > time));
         return envelope(res, 0, {
-          syncTime: Date.now(), StockAsset: state.stockAssets, Lend: [], ChildCategory: state.children,
-          ParentCategory: state.parents, AssetHistory: state.assetHistory, AccountBook: state.books,
-          Refund: state.refunds, Bill: state.bills, Transfer: state.transfers, Asset: state.assets,
-          Budget: state.budgets, Reimbursement: [], Tag: state.tags, AssetIncome: state.assetIncome,
+          syncTime: Date.now(), hasMoreData: false,
+          StockAsset: pick(state.stockAssets), Lend: [], ChildCategory: pick(state.children),
+          ParentCategory: pick(state.parents), AssetHistory: pick(state.assetHistory), AccountBook: pick(state.books),
+          Refund: pick(state.refunds), Bill: pick(state.bills), Transfer: pick(state.transfers), Asset: pick(state.assets),
+          Budget: pick(state.budgets), Reimbursement: [], Tag: pick(state.tags), AssetIncome: pick(state.assetIncome),
         });
       }
       // 写：账单
@@ -115,6 +124,7 @@ export function createMock() {
       if (path === "/bill/deleteBill") {
         const { billId } = json() || {};
         state.bills = state.bills.filter((b) => Number(b.billId) !== Number(billId));
+        state.deletedHistory.push({ tableType: 1, typeId: Number(billId), deleteTime: Date.now() });
         return envelope(res, 0, null);
       }
       // 写：转账/退款/资产/泛实体
@@ -133,11 +143,13 @@ export function createMock() {
       if (path === "/transfer/deleteTransfer") {
         const { transferId } = json() || {};
         state.transfers = state.transfers.filter((t) => Number(t.transferId) !== Number(transferId));
+        state.deletedHistory.push({ tableType: 12, typeId: Number(transferId), deleteTime: Date.now() });
         return envelope(res, 0, null);
       }
       if (path === "/refund/deleteRefund") {
         const { refundId } = json() || {};
         state.refunds = state.refunds.filter((r) => Number(r.refundId) !== Number(refundId));
+        state.deletedHistory.push({ tableType: 23, typeId: Number(refundId), deleteTime: Date.now() });
         return envelope(res, 0, null);
       }
       const entity = (() => {
@@ -162,7 +174,10 @@ export function createMock() {
       if (path.startsWith("/accountBook/getShareAccount/")) return envelope(res, 0, []);
       if (path.startsWith("/currency/getCurrencyData/")) return envelope(res, 0, []);
       if (path.startsWith("/icon/getCategoryInfo/")) return envelope(res, 0, { colorIcon: [] });
-      if (path.startsWith("/deleteHistory/getDeleteHistory/")) return envelope(res, 0, []);
+      if (path.startsWith("/deleteHistory/getDeleteHistory/")) {
+        const time = Number(path.slice(path.lastIndexOf("/") + 1)) || 0;
+        return envelope(res, 0, state.deletedHistory.filter((d) => Number(d.deleteTime) > time));
+      }
       if (path.startsWith("/bookkeeping/rateLimit/sync/start")) return envelope(res, 200, { syncCount: 1, sessionId: "s1" });
       if (path.startsWith("/bookkeeping/rateLimit/sync/end")) return envelope(res, 200, { syncCount: 0 });
       return envelope(res, 1, null, "no data");

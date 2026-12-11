@@ -40,6 +40,8 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 function failureKind(message, method) {
   const m = String(message || "");
   if (/网络请求失败|fetch failed|ECONN|ETIMEDOUT|EAI_AGAIN|socket hang up|aborted|超时/i.test(m)) return "network";
+  // 代理/中间层截断大响应时会拿到半截 JSON，按网络瞬时故障重试。
+  if (/响应不是有效 JSON/.test(m)) return "network";
   if (/HTTP 5\d\d/.test(m)) return "server";
   if (String(method).toUpperCase() === "POST" && /请求失败 \(code=1\)/.test(m)) return "write";
   return null;
@@ -50,6 +52,20 @@ function friendlyError(kind) {
   if (kind === "network") return new YimuError("云端网络暂时不可用" + suffix + "，请稍后再试");
   if (kind === "server") return new YimuError("云端服务暂时不可用" + suffix + "，请稍后再试");
   return new YimuError("云端写入暂时失败" + suffix + "，请稍后再试");
+}
+
+// 服务端两种固定原因单独给「人话」：限流不自重试（越重试越糟），登录失效让用户重扫。
+function reasonError(reason) {
+  const message =
+    reason === "too_frequent"
+      ? "云端同步限流，请约 1 分钟后再试"
+      : reason === "token_error"
+        ? "登录已失效，请重新扫码登录"
+        : "";
+  if (!message) return null;
+  const error = new YimuError(message);
+  error.reason = reason;
+  return error;
 }
 
 const originalRequest = client.request.bind(client);
@@ -63,6 +79,8 @@ client.request = async (method, path, opts = {}) => {
       return await originalRequest(method, path, opts);
     } catch (e) {
       lastError = e;
+      const mapped = reasonError(e && e.reason);
+      if (mapped) throw mapped;
       const kind = failureKind(e && e.message, method);
       if (!kind) throw e;
       if (attempt >= RETRY_ATTEMPTS) throw friendlyError(kind);
@@ -83,8 +101,18 @@ export async function getAssets() {
 }
 
 export async function getSnapshot() {
-  const r = await client.getUpdateDataPage(CONFIG.userId, 0);
+  // 兼容接口：内部同步请用 sync.js（增量）。这里不再用 time=0——服务端对全量同步限流。
+  const r = await client.getUpdateDataPage(CONFIG.userId, 1);
   return r && typeof r === "object" ? r : {};
+}
+
+/** 同步分页：`time` 为上次的 syncTime（首次用 1）；返回原始 result（含 syncTime/hasMoreData）。 */
+export async function getSyncPage(time = 1, { timeoutMs } = {}) {
+  const r = await client.request("GET", "/updateTime/getUpdateDataPage/{userId}/{time}", {
+    params: { userId: CONFIG.userId, time },
+    timeoutMs,
+  });
+  return r && typeof r === "object" ? r : null;
 }
 
 export async function saveBill(bill) {
