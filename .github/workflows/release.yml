@@ -12,7 +12,7 @@ on:
 
 permissions:
   contents: write
-  id-token: write          # npm Trusted Publishing（OIDC）需要
+  id-token: write
 
 concurrency:
   group: release-${{ inputs.tag || github.ref_name }}
@@ -21,61 +21,10 @@ concurrency:
 jobs:
   release:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
-    env:
-      RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+    timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: MeiXu6693/dsh-release-actions/publish-npm@v1
         with:
-          ref: ${{ inputs.tag || github.ref }}
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: npm
-
-      - run: npm ci
-      - run: npm test
-      - run: npm pack --dry-run
-
-      - name: Check tag matches package version
-        run: |
-          node -e "const v=require('./package.json').version;const t=process.env.RELEASE_TAG;if(t!=='v'+v){console.error('tag '+t+' != v'+v);process.exit(1)}console.log('tag ok: '+t)"
-
-      - name: Publish to npm
-        run: |
-          set -euo pipefail
-          VERSION="${RELEASE_TAG#v}"
-          if npm view "yimu-bill-cloud-mcp@${VERSION}" version >/dev/null 2>&1; then
-            echo "yimu-bill-cloud-mcp@${VERSION} 已存在于 npm，跳过发布"
-            exit 0
-          fi
-          # Trusted Publishing（OIDC）需要 npm >= 11.5.1
-          npm install -g npm@11
-          npm publish --access public --provenance
-
-      - name: Create GitHub Release
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
-            echo "release $RELEASE_TAG already exists"
-          elif [ -f "release-notes/$RELEASE_TAG.md" ]; then
-            gh release create "$RELEASE_TAG" --verify-tag --title "$RELEASE_TAG" --notes-file "release-notes/$RELEASE_TAG.md"
-          else
-            gh release create "$RELEASE_TAG" --verify-tag --title "$RELEASE_TAG" --generate-notes
-          fi
-
-      - name: Verify npm version
-        run: |
-          VERSION="${RELEASE_TAG#v}"
-          LATEST=""
-          # npm 发布后要几十秒处理才会出现在 registry，最多等 3 分钟
-          for i in $(seq 1 18); do
-            LATEST=$(npm view yimu-bill-cloud-mcp version)
-            [ "$LATEST" = "$VERSION" ] && break
-            echo "waiting for npm to serve $VERSION (latest=$LATEST) ... $i"
-            sleep 10
-          done
-          echo "本次发布 $VERSION，npm latest = $LATEST"
-          [ "$LATEST" = "$VERSION" ] || echo "::warning::npm latest 是 $LATEST，不是 $VERSION"
+          package: yimu-bill-cloud-mcp
+          tag: ${{ inputs.tag || github.ref_name }}
+          install-command: npm ci
