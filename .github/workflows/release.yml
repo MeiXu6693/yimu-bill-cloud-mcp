@@ -41,8 +41,19 @@ jobs:
           else
             gh release create "$GITHUB_REF_NAME" --verify-tag --title "$GITHUB_REF_NAME" --generate-notes
           fi
+      - name: Upgrade npm for staged publishing
+        if: env.NPM_TOKEN != ''
+        run: npm install -g npm@11
+
       - name: Stage npm release (approve in npm)
         if: env.NPM_TOKEN != ''
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-        run: npm stage publish --access public
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          pkg="$(node -p 'require("./package.json").name')"
+          if npm view "${pkg}@${version}" version >/dev/null 2>&1; then
+            echo "${pkg}@${version} 已在 npm 上，跳过 staged publish"
+          else
+            npm stage publish --access public
+          fi
