@@ -1,6 +1,6 @@
 // 读视图：把云端快照加工成 App MCP 对等的查询/统计/概览/账户/流水/预算。
 // 统计口径与 App 一致：默认排除「不计入收支」和「报销中」的账单。
-import { round2 } from "./validate.js";
+import { round2, ValidationError } from "./validate.js";
 import { assetById, categoryInfo, tagNames, resolveAccount, resolveCategory, resolveTag, resolveBook, tax } from "./taxonomy.js";
 
 export const TZ_MS = 8 * 3600 * 1000;
@@ -41,8 +41,16 @@ export async function filterBills(snap, f = {}) {
   let end;
   if (f.month) [start, end] = monthRange(f.month);
   else {
+    for (const key of ["from", "to"]) {
+      if (f[key] !== undefined && f[key] !== null && !/^\d{4}-\d{2}-\d{2}$/.test(String(f[key]))) {
+        throw new ValidationError(`${key} 必须是 yyyy-MM-dd（当前：${f[key]}）`);
+      }
+    }
     if (f.from) start = dateStartMs(f.from);
     if (f.to) end = dateEndMs(f.to);
+    if (start !== undefined && end !== undefined && start > end) {
+      throw new ValidationError(`from（${f.from}）不能晚于 to（${f.to}）`);
+    }
   }
   if (start !== undefined) list = list.filter((b) => Number(b.time) >= start);
   if (end !== undefined) list = list.filter((b) => Number(b.time) <= end);
@@ -75,12 +83,26 @@ export async function filterBills(snap, f = {}) {
   return list;
 }
 
-export async function compactBill(b) {
+/** billId → {amount, count}：退款金额汇总（App 里一笔账单可多次部分退款）。 */
+export function refundSummary(snap) {
+  const map = new Map();
+  for (const r of snap.Refund || []) {
+    const id = Number(r.billId);
+    const cur = map.get(id) || { amount: 0, count: 0 };
+    cur.amount = round2(cur.amount + Number(r.refundNum || 0));
+    cur.count += 1;
+    map.set(id, cur);
+  }
+  return map;
+}
+
+export async function compactBill(b, refunds) {
   const { parentName, childName } = await categoryInfo(b.parentCategoryId, b.childCategoryId);
   const acc = await assetById(b.assetId);
   const tnames = await tagNames(billTags(b));
   const cost = round2(b.cost);
   const discount = round2(b.discountNumber || 0);
+  const refund = refunds ? refunds.get(Number(b.billId)) : null;
   return {
     bill_id: Number(b.billId),
     time: fmtDateTime(b.time),
@@ -102,6 +124,9 @@ export async function compactBill(b) {
     child_category_id: Number(b.childCategoryId),
     book_id: Number(b.bookId),
     bill_type: Number(b.billType || 0),
+    refunded: round2((refund && refund.amount) || 0),
+    refund_count: Number((refund && refund.count) || 0),
+    net: round2(cost - ((refund && refund.amount) || 0)),
   };
 }
 
@@ -110,8 +135,9 @@ export async function queryBills(snap, f = {}) {
   const offset = Number(f.offset || 0);
   const limit = Math.min(Number(f.limit || 50), 200);
   const page = list.slice(offset, offset + limit);
+  const refunds = refundSummary(snap);
   const bills = [];
-  for (const b of page) bills.push(await compactBill(b));
+  for (const b of page) bills.push(await compactBill(b, refunds));
   return { count: list.length, offset, limit, total: round2(list.reduce((s, b) => s + Number(b.cost), 0)), bills };
 }
 
@@ -153,6 +179,9 @@ export async function statsView(snap, f = {}) {
 }
 
 export async function overviewView(snap, f = {}) {
+  if (f.from || f.to) {
+    throw new ValidationError("overview 只支持 month（yyyy-MM）；按日期区间请用 stats 或 query_bills");
+  }
   const month = f.month || currentMonth();
   const [ms, me] = monthRange(month);
   const today = fmtDate(Date.now());
@@ -178,6 +207,7 @@ export async function accountsView(snap) {
   const funds = [];
   const credit = [];
   const debt = [];
+  const transferableTypes = new Set([1, 2, 3]);
   for (const a of t.assetList) {
     const obj = {
       name: a.assetName,
@@ -185,6 +215,7 @@ export async function accountsView(snap) {
       type: Number(a.assetType),
       group: a.groupName || "",
       quota: round2(a.totalQuota || 0),
+      transferable: transferableTypes.has(Number(a.assetType)),
     };
     if (a.groupName === "报销" || Number(a.assetType) === 9) continue;
     if (Number(a.assetType) === 1 || Number(a.assetType) === 3) {
@@ -210,12 +241,63 @@ export async function accountsView(snap) {
   }];
   const stocks = (snap.StockAsset || []).filter((s) => !s.hide);
   const costBasis = round2(stocks.reduce((s, x) => s + Number(x.primeCost || 0) * Number(x.primeNum || 0), 0));
+  const holdings = stocks.map((s) => ({
+    name: s.name,
+    code: s.code || "",
+    group: s.groupName || "",
+    num: Number(s.primeNum || 0),
+    cost_basis: round2(Number(s.primeCost || 0) * Number(s.primeNum || 0)),
+    transferable: false,
+  }));
   return {
     funds,
     credit,
     debt,
     reimbursement,
-    investments: { count: stocks.length, cost_basis: costBasis, valuation: "cost", note: "云端接口无现价/市值，只有成本口径" },
+    investments: {
+      count: stocks.length,
+      cost_basis: costBasis,
+      valuation: "cost",
+      note: "云端接口无现价/市值，只有成本口径；投资账户不支持 transfer_add",
+      holdings,
+    },
+  };
+}
+
+/** 退款明细（report type=refunds）。 */
+export function refundsView(snap, f = {}) {
+  const bills = new Map((snap.Bill || []).map((b) => [Number(b.billId), b]));
+  const items = (snap.Refund || [])
+    .map((r) => {
+      const infos = (() => {
+        try {
+          const raw = typeof r.refundInfos === "string" ? JSON.parse(r.refundInfos) : r.refundInfos;
+          return Array.isArray(raw) ? raw : [];
+        } catch {
+          return [];
+        }
+      })();
+      const first = infos.length ? (typeof infos[0] === "string" ? JSON.parse(infos[0]) : infos[0]) : {};
+      const bill = bills.get(Number(r.billId));
+      return {
+        refund_id: Number(r.refundId),
+        bill_id: Number(r.billId),
+        amount: round2(r.refundNum),
+        time: first.time ? fmtDateTime(first.time) : null,
+        asset_id: first.assetId !== undefined ? Number(first.assetId) : null,
+        remark: first.remark || "",
+        bill_time: bill ? fmtDateTime(bill.time) : null,
+        bill_cost: bill ? round2(bill.cost) : null,
+        bill_remark: bill ? bill.remark || "" : "",
+      };
+    })
+    .sort((a, b) => String(b.time || "").localeCompare(String(a.time || "")));
+  const month = f.month;
+  const filtered = month ? items.filter((x) => x.time && x.time.startsWith(month)) : items;
+  return {
+    count: filtered.length,
+    total: round2(filtered.reduce((s, x) => s + x.amount, 0)),
+    items: filtered,
   };
 }
 

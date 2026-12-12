@@ -30,6 +30,8 @@ const USAGE = `用法: yimu-bill-cloud-mcp [选项]
   YIMU_FULL_REFRESH_MS     可选。本地快照多久后重新全量，默认 86400000（24h）。
   YIMU_SYNC_COOLDOWN_MS    可选。被限流后的本地冷却，默认 60000。
   YIMU_BOOTSTRAP_TIMEOUT_MS 可选。首次全量请求超时，默认 120000。
+  YIMU_WRITE_CHUNK         可选。批量写入每批条数，默认 50（最大 100）。
+  YIMU_WRITE_VERIFY_MS     可选。写后回读确认最长等待，默认 15000。
 `;
 
 /** 离线列出工具清单（不需要 token）。 */

@@ -4,7 +4,15 @@ import { deleteBill, saveBill, saveBills, saveEntity } from "./client.js";
 import { invalidate, snapshot, waitFor } from "./cache.js";
 import { assertBill, assertRefund, assertTransfer, round2, ValidationError } from "./validate.js";
 import { aggregate, applyEffects, billEffect, negate, refundEffects, transferEffects } from "./balance.js";
-import { categoryInfo, resolveAccount, resolveBook, resolveCategory, resolveTag } from "./taxonomy.js";
+import {
+  categoryInfo,
+  invalidateTaxonomy,
+  resolveAccount,
+  resolveBook,
+  resolveCategory,
+  resolveTag,
+  tax,
+} from "./taxonomy.js";
 
 const TZ_MS = 8 * 3600 * 1000;
 
@@ -94,33 +102,199 @@ async function softConfirm(predicate, timeoutMs = 12000) {
   }
 }
 
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+const ASSET_TYPE_LABEL = {
+  1: "资金",
+  2: "信用卡",
+  3: "充值",
+  4: "投资理财",
+  5: "二手货物",
+  6: "借出",
+  7: "借入",
+  8: "贷款",
+  9: "报销",
+  10: "房贷",
+  11: "理财",
+};
+const TRANSFERABLE_TYPES = new Set([1, 2, 3]);
+
+/** 账户类型不支持转账时给出可执行提示；纯「找不到」返回空串。 */
+async function transferAccountHint(name) {
+  const key = String(name ?? "").trim();
+  const snap = await snapshot();
+  const holding = (snap.StockAsset || []).find((s) => s.name === key);
+  if (holding) {
+    return `「${key}」是投资账户（${holding.groupName || "基金/理财"}），不支持作为转账账户；可用账户见 accounts.funds / accounts.credit`;
+  }
+  const t = await tax();
+  const asset = [...t.assets.values()].find((a) => a.name === key);
+  if (asset) {
+    return `「${key}」是${ASSET_TYPE_LABEL[asset.type] || "该类型"}账户（assetType=${asset.type}），不支持转账；仅支持资金 / 信用卡 / 充值类`;
+  }
+  return "";
+}
+
+async function resolveTransferAccount(input) {
+  try {
+    return await resolveAccount(input);
+  } catch (error) {
+    const hint = await transferAccountHint(input);
+    if (hint) throw new ValidationError(hint);
+    throw error;
+  }
+}
+
+/**
+ * 轮询确认一批 billId 是否已在云端快照里出现。
+ * 返回「已确认存在」的 billId 集合（超时则返回最后一次快照的结果）。
+ */
+async function confirmBillsInCloud(billIds, { timeoutMs = CONFIG.writeVerifyMs } = {}) {
+  const ids = new Set(billIds.map(Number));
+  const deadline = Date.now() + timeoutMs;
+  const delays = [300, 700, 1500, 3000];
+  let attempt = 0;
+  let present = new Set();
+  for (;;) {
+    const snap = await snapshot({ force: true });
+    present = new Set((snap.Bill || []).map((b) => Number(b.billId)));
+    if ([...ids].every((id) => present.has(id))) return present;
+    if (Date.now() >= deadline) return present;
+    await sleep(delays[Math.min(attempt, delays.length - 1)]);
+    attempt += 1;
+  }
+}
+
+/**
+ * 逐条创建账单：逐条校验 → 分批写入 → 回读确认 → 缺失重试 → 只按确认项校正余额。
+ * 返回逐条结果，绝不把「没落库」当成功。
+ */
 export async function createBills(items, { verify = true } = {}) {
   if (!Array.isArray(items) || !items.length) throw new ValidationError("bills 不能为空");
   const snap = await snapshot();
   const existing = new Set((snap.Bill || []).map((b) => Number(b.billId)));
-  const bills = [];
+
+  const results = new Array(items.length);
   const skipped = [];
-  for (const item of items) {
-    if (item.bill_id && existing.has(Number(item.bill_id))) {
-      skipped.push(Number(item.bill_id));
+  const pending = []; // { index, bill }
+  const seen = new Set();
+
+  for (let index = 0; index < items.length; index += 1) {
+    const item = items[index];
+    const explicitId = item && item.bill_id !== undefined && item.bill_id !== null ? Number(item.bill_id) : null;
+    if (explicitId !== null && seen.has(explicitId)) {
+      results[index] = { index, bill_id: explicitId, status: "invalid", reason: "同一批里 bill_id 重复" };
       continue;
     }
-    const bill = await buildBill(item);
-    while (existing.has(bill.billId)) bill.billId = nextId();
-    existing.add(bill.billId);
-    bills.push(bill);
+    if (explicitId !== null) seen.add(explicitId);
+    if (explicitId !== null && existing.has(explicitId)) {
+      skipped.push(explicitId);
+      results[index] = { index, bill_id: explicitId, status: "existing", reason: "云端已有该 bill_id，按幂等跳过" };
+      continue;
+    }
+    try {
+      const bill = await buildBill(item);
+      while (existing.has(bill.billId)) bill.billId = nextId();
+      existing.add(bill.billId);
+      pending.push({ index, bill });
+    } catch (error) {
+      results[index] = {
+        index,
+        bill_id: explicitId,
+        status: "invalid",
+        reason: String((error && error.message) || error),
+      };
+    }
   }
-  if (bills.length) await saveBills(bills);
-  if (!bills.length) return { created: [], skipped_existing: skipped, assets_after: {}, verified: true };
+
+  const confirmed = [];
+  const rejected = [];
+  for (let start = 0; start < pending.length; start += CONFIG.writeChunk) {
+    const chunk = pending.slice(start, start + CONFIG.writeChunk);
+    await saveBills(chunk.map((x) => x.bill));
+
+    const present = await confirmBillsInCloud(chunk.map((x) => x.bill.billId));
+    const missing = chunk.filter((x) => !present.has(Number(x.bill.billId)));
+    const retry = [];
+    for (const x of missing) {
+      try {
+        await saveBill(x.bill);
+        retry.push(x);
+      } catch (error) {
+        rejected.push({ ...x, reason: `单条重试失败：${String((error && error.message) || error)}` });
+      }
+    }
+    if (retry.length) {
+      const presentAfterRetry = await confirmBillsInCloud(
+        retry.map((x) => x.bill.billId),
+        { timeoutMs: Math.max(3000, Math.round(CONFIG.writeVerifyMs / 2)) },
+      );
+      for (const x of retry) {
+        if (presentAfterRetry.has(Number(x.bill.billId))) confirmed.push(x);
+        else {
+          rejected.push({
+            ...x,
+            reason: `云端未在 ${Math.round(CONFIG.writeVerifyMs / 1000)} 秒内确认落库（可能被服务端拒绝或批量限制）`,
+          });
+        }
+      }
+    }
+    for (const x of chunk) {
+      if (present.has(Number(x.bill.billId))) confirmed.push(x);
+    }
+  }
+
   invalidate();
-  const verified = await softConfirm((s) => bills.every((b) => (s.Bill || []).some((x) => Number(x.billId) === b.billId)));
-  const effects = aggregate(bills.map(billEffect));
-  const assets_after = await applyEffects(effects, { verify });
+  invalidateTaxonomy();
+
+  // 余额只按确认落库的账单校正，避免「账单没进去、余额先扣」。
+  const confirmedBills = confirmed.map((x) => x.bill);
+  const effects = aggregate(confirmedBills.map(billEffect));
+  const assets_after = confirmedBills.length ? await applyEffects(effects, { verify }) : {};
+
+  for (const x of confirmed) {
+    results[x.index] = {
+      index: x.index,
+      bill_id: Number(x.bill.billId),
+      status: "created",
+    };
+  }
+  for (const x of rejected) {
+    results[x.index] = {
+      index: x.index,
+      bill_id: Number(x.bill.billId),
+      status: "rejected",
+      reason: x.reason,
+    };
+  }
+
+  const created = confirmed.map((x) => ({
+    bill_id: Number(x.bill.billId),
+    time: x.bill.time,
+    cost: x.bill.cost,
+    discount: x.bill.discountNumber,
+  }));
+  const errors = rejected.map((x) => ({ bill_id: Number(x.bill.billId), reason: x.reason }));
+  for (const r of results) {
+    if (r && r.status === "invalid") errors.push({ bill_id: r.bill_id, reason: r.reason });
+  }
+  const invalidCount = results.filter((r) => r && r.status === "invalid").length;
+
   return {
-    created: bills.map((b) => ({ bill_id: b.billId, time: b.time, cost: b.cost, discount: b.discountNumber })),
+    results: results.filter(Boolean),
+    summary: {
+      requested: items.length,
+      created: created.length,
+      existing: skipped.length,
+      invalid: invalidCount,
+      rejected: rejected.length,
+    },
+    created,
     skipped_existing: skipped,
+    errors,
+    complete: rejected.length === 0 && invalidCount === 0,
+    verified: rejected.length === 0,
     assets_after,
-    verified,
   };
 }
 
@@ -177,6 +351,7 @@ export async function updateBill(params = {}) {
   const effects = aggregate([billEffect(next), negate(billEffect(old))]);
   await saveBill(next);
   invalidate();
+  invalidateTaxonomy();
   const verified = await softConfirm((s) => (s.Bill || []).some((b) => Number(b.billId) === Number(next.billId) && Number(b.updateTime) >= Number(next.updateTime) - 1000));
   const assets_after = await applyEffects(effects, { verify: true });
   return { bill_id: Number(next.billId), changed, assets_after, verified };
@@ -189,14 +364,22 @@ export async function deleteBillById(params = {}) {
   const effects = negate(billEffect(old));
   await deleteBill(old.billId);
   invalidate();
+  invalidateTaxonomy();
   const verified = await softConfirm((s) => !(s.Bill || []).some((b) => Number(b.billId) === Number(old.billId)));
   const assets_after = await applyEffects(effects, { verify: true });
   return { deleted: true, bill_id: Number(old.billId), assets_after, verified };
 }
 
 export async function addTransfer(item = {}) {
-  const from = await resolveAccount(item.from);
-  const to = await resolveAccount(item.to);
+  const from = await resolveTransferAccount(item.from);
+  const to = await resolveTransferAccount(item.to);
+  for (const acc of [from, to]) {
+    if (!TRANSFERABLE_TYPES.has(Number(acc.type))) {
+      throw new ValidationError(
+        `「${acc.name}」是${ASSET_TYPE_LABEL[Number(acc.type)] || "该类型"}账户（assetType=${acc.type}），不支持转账；仅支持资金 / 信用卡 / 充值类`,
+      );
+    }
+  }
   if (Number(from.id) === Number(to.id)) throw new ValidationError("转出/转入账户不能相同");
   const amount = round2(item.amount);
   if (!(amount > 0)) throw new ValidationError("amount 必须 > 0");
@@ -239,6 +422,7 @@ export async function addTransfer(item = {}) {
     throw e;
   }
   invalidate();
+  invalidateTaxonomy();
   const verified = await softConfirm((s) => (s.Transfer || []).some((t) => Number(t.transferId) === transfer.transferId));
   const effects = aggregate([transferEffects(transfer), discountBill ? billEffect(discountBill) : new Map()]);
   const assets_after = await applyEffects(effects, { verify: true });
@@ -288,6 +472,7 @@ export async function refundBill(item = {}) {
   assertRefund(refund);
   await saveEntity("refund", "addOrUpdateRefund", refund);
   invalidate();
+  invalidateTaxonomy();
   const verified = await softConfirm((s) => (s.Refund || []).some((r) => Number(r.refundId) === refund.refundId));
   const assets_after = await applyEffects(refundEffects(refund), { verify: true });
   return { refund_id: refund.refundId, bill_id: Number(bill.billId), amount, account: account.name, assets_after, verified };
@@ -301,6 +486,8 @@ export async function assetAdjust(item = {}) {
   else throw new ValidationError("asset_adjust 需要 amount 或 delta");
   const before = round2(acc.number || 0);
   const assets_after = await applyEffects(new Map([[acc.id, round2(target - before)]]), { verify: true });
+  invalidate();
+  invalidateTaxonomy();
   return { account: acc.name, before, after: target, assets_after };
 }
 
@@ -319,6 +506,7 @@ export async function deleteTransferById(params = {}) {
   await saveEntity("transfer", "deleteTransfer", { transferId: Number(t.transferId), userId: Number(CONFIG.userId) });
   if (discountBill) await deleteBill(discountBill.billId);
   invalidate();
+  invalidateTaxonomy();
   const verified = await softConfirm((s) => !(s.Transfer || []).some((x) => Number(x.transferId) === Number(t.transferId))
     && (!discountBill || !(s.Bill || []).some((b) => Number(b.billId) === Number(discountBill.billId))));
   const assets_after = await applyEffects(effects, { verify: true });
@@ -334,6 +522,7 @@ export async function deleteRefundById(params = {}) {
   const effects = negate(refundEffects(r));
   await saveEntity("refund", "deleteRefund", { refundId: Number(r.refundId), userId: Number(CONFIG.userId) });
   invalidate();
+  invalidateTaxonomy();
   const verified = await softConfirm((s) => !(s.Refund || []).some((x) => Number(x.refundId) === Number(r.refundId)));
   const assets_after = await applyEffects(effects, { verify: true });
   return { deleted: true, refund_id: Number(r.refundId), assets_after, verified };

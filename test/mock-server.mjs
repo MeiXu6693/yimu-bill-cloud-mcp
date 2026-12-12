@@ -38,6 +38,8 @@ export function createMock() {
     deletedHistory: [], // {tableType, typeId, deleteTime}：模拟服务端删除历史
     syncCalls: [],      // {time}：记录 getUpdateDataPage 的 time 参数，供同步测试断言
     requests: [],       // {method, path}：全部请求流水，供限流/重试次数断言
+    dropBills: new Set(),   // 永远不落库的 billId（模拟服务端静默丢行）
+    dropOnce: new Set(),    // 只丢第一次的 billId（模拟丢行后重试成功）
     inject: null,   // 测试用：{path, times, code?, httpStatus?} 模拟瞬时失败
     scanPolls: 0,   // 扫码状态轮询次数
   };
@@ -109,6 +111,8 @@ export function createMock() {
       // 写：账单
       if (path === "/bill/addOrUpdateBill") {
         const b = json() || {};
+        const id = Number(b.billId);
+        if (state.dropBills.has(id) || state.dropOnce.delete(id)) return envelope(res, 0, null);
         const i = state.bills.findIndex((x) => Number(x.billId) === Number(b.billId));
         if (i >= 0) state.bills[i] = { ...state.bills[i], ...b }; else state.bills.push(b);
         return envelope(res, 0, null);
@@ -116,6 +120,8 @@ export function createMock() {
       if (path === "/bill/addOrUpdateBillList") {
         const list = json() || [];
         for (const b of list) {
+          const id = Number(b.billId);
+          if (state.dropBills.has(id) || state.dropOnce.delete(id)) continue;
           const i = state.bills.findIndex((x) => Number(x.billId) === Number(b.billId));
           if (i >= 0) state.bills[i] = { ...state.bills[i], ...b }; else state.bills.push(b);
         }
@@ -156,6 +162,9 @@ export function createMock() {
         let m = path.match(/^\/asset\/addOrUpdateAsset$/); if (m) return ["assets", "assetId"];
         m = path.match(/^\/tag\/addOrUpdateTag$/); if (m) return ["tags", "tagId"];
         m = path.match(/^\/accountBook\/addOrUpdateAccountBook$/); if (m) return ["books", "accountBookId"];
+        m = path.match(/^\/parentCategory\/addOrUpdateParentCategory$/); if (m) return ["parents", "categoryId"];
+        m = path.match(/^\/childCategory\/addOrUpdateChildCategory$/); if (m) return ["children", "categoryId"];
+        m = path.match(/^\/assetHistory\/addOrUpdateAssetHistory$/); if (m) return ["assetHistory", "assetHistoryId"];
         return null;
       })();
       if (entity) {

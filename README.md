@@ -15,6 +15,8 @@
 ## 特性
 
 - **语义化写入**：`bill_add` / `bills_add` / `bill_update` / `bill_delete` / `transfer_add` 只传业务参数（账户名、分类名、金额、优惠…），payload 构造、字段校验、账户/分类解析都在服务端完成。
+- **写入可验证**：`bills_add` 分批写入后逐条回读确认；缺失项单条重试，仍缺失则记 `rejected` 并给原因，
+  余额只按确认落库的账单校正，不会「部分成功却报成功」。
 - **自动余额**：网页 API 的增删改不维护资产余额；MCP 统一计算 Δ、写 `save_asset`、回读校验（容差 0.005）。
 - **App 对等查询**：`overview` / `query_bills` / `stats` / `accounts` / `report`（流水、预算、持仓、目录），统计口径排除「不计收支」与「报销中」。
 - **增量同步**：首次拉一次全量并落盘到本地快照，之后只按游标拉变更、并按删除历史剔除已删记录；
@@ -30,7 +32,7 @@
 git clone https://github.com/MeiXu6693/yimu-bill-cloud-mcp.git
 cd yimu-bill-cloud-mcp
 npm install
-npm test          # 32 个用例（含离线清单、独立登录、增量同步与限流提示）
+npm test          # 45 个用例（含离线清单、独立登录、增量同步、写入契约）
 
 node src/index.js
 ```
@@ -57,6 +59,8 @@ node src/index.js
 - `YIMU_FULL_REFRESH_MS`：本地快照多久后重新全量，默认 24 小时。
 - `YIMU_SYNC_COOLDOWN_MS`：被服务端限流后的本地冷却，默认 `60000`。
 - `YIMU_BOOTSTRAP_TIMEOUT_MS`：首次全量请求超时（约 300KB），默认 `120000`。
+- `YIMU_WRITE_CHUNK`：批量写入每批条数，默认 `50`（最大 100）。
+- `YIMU_WRITE_VERIFY_MS`：写后回读确认的最长等待，默认 `15000`。
 - 测试专用：`YIMU_MOCK_BASE` 可把官方域名重写到本地 mock。
 
 ### 作为 MCP 服务注册（Claude Desktop、其他 MCP 客户端）
@@ -112,12 +116,22 @@ DSH 插件模式由插件注入 `YIMU_TOKEN`，不会注册这 3 个工具。
 
 | 工具 | 路由 |
 |---|---|
-| `report` | `flow` / `budget` / `holdings` / `investment_records` / `books` / `categories` / `tags` / `currency` / `share_accounts` / `account_members` / `delete_history` / `category_info` |
-| `admin` | `payment`（`refund` / `refund_delete` / `transfer_delete` / `asset_adjust`）、`entity`（资产/账本/标签/分类/借贷/报销/附件记录/导入记录/资产变动 save/delete）、`system`（`refresh_cache` / `token_status` / `sync_start` / `sync_end` / `parse_bill_text`） |
+| `report` | `flow` / `budget` / `holdings` / `refunds`（逐笔退款+关联账单，`month` 过滤） / `investment_records` / `books` / `categories` / `tags` / `currency` / `share_accounts` / `account_members` / `delete_history` / `category_info` |
+| `admin` | `payment`（`refund` / `refund_delete` / `transfer_delete` / `asset_adjust`）、`entity`（资产/账本/标签/分类/借贷/报销/附件记录/导入记录/资产变动 save/delete）、`system`（`refresh_cache` / `token_status` / `sync_start` / `sync_end` / `parse_bill_text` / `schema`） |
 
 ## 关键语义
 
 - **统计口径**：默认排除「不计入收支」（`notIntoTotal`）和「报销中」（`reimbursement && !reimbursementEnd`）；`include_excluded:true` 放开。`stats` 默认只算支出（`type` 可 income/all）。
+- **时间区间**：`month`（`yyyy-MM`）优先；`from`/`to` 为 `yyyy-MM-dd` 闭区间（含当天 00:00–23:59:59），`from` 不能晚于 `to`。
+  `overview` 只支持 `month`，传 `from/to` 会明确报错（避免静默返回本月）。
+- **批量写入结果**：`bills_add` 返回 `results[{bill_id,status:created|existing|invalid|rejected,reason}]` 与
+  `summary{requested,created,existing,invalid,rejected}`、`errors[]`、`complete`；余额只按 `created` 项校正。
+  单条 `bill_add` 失败会直接报错，不返回“看起来成功”的结构。
+- **bill_id**：由客户端生成，范围 1e8–2147483646；越界在参数层就被拒绝。重复传同一 ID 按幂等跳过。
+- **退款**：`query_bills` 每条带 `refunded`（已退金额）、`refund_count`、`net`（实付−已退）；明细用 `report type=refunds`。
+- **账户**：`accounts` 的 `funds/credit/debt` 每项带 `transferable`；投资持仓在 `investments.holdings`（成本口径），
+  不支持 `transfer_add`——传基金名会得到「投资账户不支持转账」而不是「找不到账户」。
+- **缓存**：读工具数据来自本地快照（30s TTL）与名称缓存（10 分钟）；所有写操作会自动失效两者，写后立即可读。
 - **余额**：支出 `-cost`、收入 `+cost`；转账转出 `-cost`、转入 `+toCost`，`serviceCharge` 是优惠/手续费展示字段，优惠会另建关联收入账单（`billId` 指向它）；退款 `+refundNum`；删除取反；改单按新旧差额。
 - **完整校验**：账单必须包含 `billId/inAssetTime/updateTime/billShareInfo/discountNumber` 等字段，缺字段直接拒绝（防“账单页看不见”的 ghost 记录）。
 - **幂等**：账单可显式传 `bill_id`（1e8–2^31-1），已存在则跳过。

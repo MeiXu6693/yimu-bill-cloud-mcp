@@ -38,4 +38,8 @@ export const CONFIG = {
   syncCooldownMs: num(process.env.YIMU_SYNC_COOLDOWN_MS, 60000),
   // 首次全量快照约 300KB，经代理时可能较慢，单独给更长超时。
   bootstrapTimeoutMs: num(process.env.YIMU_BOOTSTRAP_TIMEOUT_MS, 120000),
+  // 批量写入的分批大小（服务端对超大批量的处理不完全可靠，默认 50 便于逐批校验）。
+  writeChunk: Math.max(1, Math.min(num(process.env.YIMU_WRITE_CHUNK, 50) || 50, 100)),
+  // 写入后回读确认的最长等待（毫秒）。
+  writeVerifyMs: num(process.env.YIMU_WRITE_VERIFY_MS, 15000),
 };

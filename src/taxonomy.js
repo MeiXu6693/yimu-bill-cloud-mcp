@@ -60,6 +60,11 @@ export async function tax() {
   return refresh();
 }
 
+/** 资产/分类/标签/账本变更后失效名称缓存（写操作必须调用）。 */
+export function invalidateTaxonomy() {
+  state.at = 0;
+}
+
 function names(map, limit = 12) {
   return [...map.values()].slice(0, limit).map((x) => x.name).join("、");
 }
